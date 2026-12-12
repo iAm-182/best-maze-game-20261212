@@ -50,6 +50,11 @@ export class InputHandler {
   }
 
   onKeyDown(e) {
+    if (e.code === "ShiftLeft" || e.code === "ShiftRight") {
+      this.keysDown.add(e.code);
+      this.callbacks.onSprint(true);
+      return;
+    }
     const dir = this.directionFor(e.code);
     if (dir) {
       e.preventDefault();
@@ -67,6 +72,11 @@ export class InputHandler {
   }
 
   onKeyUp(e) {
+    if (e.code === "ShiftLeft" || e.code === "ShiftRight") {
+      this.keysDown.delete(e.code);
+      if (!this.keysDown.has("ShiftLeft") && !this.keysDown.has("ShiftRight")) this.callbacks.onSprint(false);
+      return;
+    }
     if (!this.directionFor(e.code)) return;
     this.keysDown.delete(e.code);
     let held = null;

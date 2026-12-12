@@ -45,6 +45,9 @@ export class SoundBank {
   trap() { this.blip(180, 0.3, "sawtooth", 0.14, 60); }
   caught() { this.blip(520, 0.4, "square", 0.1, 130); }
   checkpoint() { this.blip(523, 0.18, "sine", 0.1, 784); }
+  portal() { this.blip(392, 0.3, "sine", 0.12, 1175); }
+  flare() { this.blip(784, 0.22, "triangle", 0.12, 1568); }
+  deadEnd() { this.blip(196, 0.16, "triangle", 0.08, 147); }
   win() {
     const notes = [523, 659, 784, 1047];
     notes.forEach((n, i) => setTimeout(() => this.blip(n, 0.28, "triangle", 0.13), i * 110));

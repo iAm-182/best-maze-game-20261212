@@ -21,6 +21,11 @@ export class Player {
     this.heldDir = null;
     this.moves = 0;
     this.stepTime = 0.11;
+    this.sprinting = false;
+  }
+
+  currentStepTime() {
+    return this.sprinting ? this.stepTime / 1.8 : this.stepTime;
   }
 
   get moving() {
@@ -38,7 +43,7 @@ export class Player {
 
   update(dt, canEnter, onArrive) {
     if (this.tween < 1) {
-      this.tween = Math.min(1, this.tween + dt / this.stepTime);
+      this.tween = Math.min(1, this.tween + dt / this.currentStepTime());
       const e = easeOutQuad(this.tween);
       this.drawX = this.fromX + (this.toX - this.fromX) * e;
       this.drawY = this.fromY + (this.toY - this.fromY) * e;

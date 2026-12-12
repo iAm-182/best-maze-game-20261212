@@ -1,5 +1,6 @@
 // Procedural maze generation: recursive backtracker, braiding, and placement of
-// the exit, keys, doors, stars, traps and checkpoints on the carved corridors.
+// the exit, keys, doors, stars, traps, checkpoints, portal pairs and lantern
+// flares on the carved corridors.
 
 import { makeRng, shuffleInPlace, pickRandom } from "./rng.js";
 
@@ -22,6 +23,7 @@ export function generateMaze(level) {
 
   const placed = placeFeatures(grid, cols, rows, level, rng, start, exit, solution);
 
+  const deadEnds = collectDeadEnds(grid, cols, rows, start, exit);
   return {
     cols,
     rows,
@@ -35,6 +37,10 @@ export function generateMaze(level) {
     traps: placed.traps,
     checkpoint: placed.checkpoint,
     wispSpawns: placed.wispSpawns,
+    portals: placed.portals,
+    flares: placed.flares,
+    deadEnds,
+    deadEndSet: new Set(deadEnds.map((c) => c.x + "," + c.y)),
     floorCount: countFloors(grid, cols, rows),
   };
 }
@@ -170,6 +176,18 @@ function farthestCell(distances, cols, rows, start) {
   return best;
 }
 
+function collectDeadEnds(grid, cols, rows, start, exit) {
+  const deadEnds = [];
+  for (let y = 1; y < rows - 1; y++) {
+    for (let x = 1; x < cols - 1; x++) {
+      if (grid[y][x] !== TILE.FLOOR) continue;
+      if ((x === start.x && y === start.y) || (x === exit.x && y === exit.y)) continue;
+      if (countOpenNeighbours(grid, x, y) === 1) deadEnds.push({ x, y });
+    }
+  }
+  return deadEnds;
+}
+
 function countFloors(grid, cols, rows) {
   let n = 0;
   for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) if (grid[y][x] !== TILE.WALL) n++;
@@ -258,5 +276,94 @@ function placeFeatures(grid, cols, rows, level, rng, start, exit, solution) {
     if (c) wispSpawns.push(c);
   }
 
-  return { keys, doors, stars, traps, checkpoint, wispSpawns };
+  const portals = placePortalPairs(grid, cols, rows, level, rng, start, solution, used, branches, deadEnds, checkpoint, doors);
+  const flares = placeLanternFlares(level, used, branches, deadEnds);
+
+  return { keys, doors, stars, traps, checkpoint, wispSpawns, portals, flares };
+}
+
+function placePortalPairs(grid, cols, rows, level, rng, start, solution, used, branches, deadEnds, checkpoint, doors) {
+  const portals = [];
+  const pairCount = level.portals || 0;
+  if (pairCount <= 0) return portals;
+  const doorsOpen = new Set(doors.map((d) => d.x + "," + d.y));
+  const distFromStart = floodDistances(grid, cols, rows, start, doorsOpen);
+  const doorDepth = doorDepthByCell(grid, cols, rows, start, doors);
+  const minGap = Math.max(10, Math.floor(solution.length * 0.3));
+  const pool = [];
+  for (const c of branches.concat(deadEnds)) {
+    const k = c.x + "," + c.y;
+    if (used.has(k)) continue;
+    if (c.x === checkpoint.x && c.y === checkpoint.y) continue;
+    pool.push(c);
+  }
+  shuffleInPlace(rng, pool);
+  for (let pair = 0; pair < pairCount; pair++) {
+    let best = null;
+    for (const a of pool) {
+      const ka = a.x + "," + a.y;
+      if (used.has(ka)) continue;
+      const distFromA = floodDistances(grid, cols, rows, a, doorsOpen);
+      for (const b of pool) {
+        const kb = b.x + "," + b.y;
+        if (used.has(kb) || kb === ka) continue;
+        const gap = distFromA[b.y][b.x];
+        if (gap < 8) continue;
+        if (doorDepth[a.y][a.x] !== doorDepth[b.y][b.x]) continue;
+        if (Math.abs(distFromStart[a.y][a.x] - distFromStart[b.y][b.x]) < 4) continue;
+        if (!best || gap > best.gap) best = { a, b, gap };
+        if (gap >= minGap) break;
+      }
+      if (best && best.gap >= minGap) break;
+    }
+    if (!best) break;
+    portals.push({ x: best.a.x, y: best.a.y, pair, label: "ABCDEF"[pair % 6] });
+    portals.push({ x: best.b.x, y: best.b.y, pair, label: "ABCDEF"[pair % 6] });
+    used.add(best.a.x + "," + best.a.y);
+    used.add(best.b.x + "," + best.b.y);
+  }
+  return portals;
+}
+
+function doorDepthByCell(grid, cols, rows, start, doors) {
+  const doorCells = new Set(doors.map((d) => d.x + "," + d.y));
+  const depth = [];
+  for (let y = 0; y < rows; y++) depth.push(new Array(cols).fill(-1));
+  const queue = [start];
+  depth[start.y][start.x] = 0;
+  let head = 0;
+  while (head < queue.length) {
+    const c = queue[head++];
+    for (const d of [{ x: 1, y: 0 }, { x: -1, y: 0 }, { x: 0, y: 1 }, { x: 0, y: -1 }]) {
+      const nx = c.x + d.x;
+      const ny = c.y + d.y;
+      if (!grid[ny] || grid[ny][nx] === TILE.WALL) continue;
+      const nd = depth[c.y][c.x] + (doorCells.has(nx + "," + ny) ? 1 : 0);
+      if (depth[ny][nx] === -1 || nd < depth[ny][nx]) {
+        depth[ny][nx] = nd;
+        queue.push({ x: nx, y: ny });
+      }
+    }
+  }
+  return depth;
+}
+
+function placeLanternFlares(level, used, branches, deadEnds) {
+  const flares = [];
+  const count = level.flares || 0;
+  const takeFree = (pool) => {
+    for (const c of pool) {
+      const k = c.x + "," + c.y;
+      if (!used.has(k)) {
+        used.add(k);
+        return c;
+      }
+    }
+    return null;
+  };
+  for (let i = 0; i < count; i++) {
+    const c = takeFree(branches) || takeFree(deadEnds);
+    if (c) flares.push({ x: c.x, y: c.y, taken: false });
+  }
+  return flares;
 }

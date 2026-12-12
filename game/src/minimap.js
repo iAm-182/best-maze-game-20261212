@@ -29,7 +29,7 @@ export function drawMinimap(ctx, rect, state) {
   const ox = rect.x + (rect.w - cell * maze.cols) / 2;
   const oy = rect.y + 44 + (mapH - cell * maze.rows) / 2;
 
-  ctx.fillStyle = "#070b16";
+  ctx.fillStyle = "#1d1440";
   ctx.fillRect(ox - 3, oy - 3, cell * maze.cols + 6, cell * maze.rows + 6);
 
   for (let y = 0; y < maze.rows; y++) {
@@ -38,15 +38,61 @@ export function drawMinimap(ctx, rect, state) {
       const tile = maze.grid[y][x];
       if (tile === TILE.WALL) {
         if (wallKnown(maze, explored, x, y)) {
-          ctx.fillStyle = "#33436e";
+          ctx.fillStyle = "#6b55b8";
           ctx.fillRect(ox + x * cell, oy + y * cell, Math.ceil(cell), Math.ceil(cell));
         }
         continue;
       }
-      if (!explored.has(key)) continue;
-      ctx.fillStyle = tile === TILE.DOOR ? "#8a5f2e" : "#7fa6c9";
+      if (!explored.has(key)) {
+        // Fog dot: unexplored ground shows as mist, so the map visibly fills.
+        ctx.fillStyle = "#3d2c6e";
+        ctx.beginPath();
+        ctx.arc(ox + (x + 0.5) * cell, oy + (y + 0.5) * cell, Math.max(1.2, cell * 0.16), 0, Math.PI * 2);
+        ctx.fill();
+        continue;
+      }
+      ctx.fillStyle = tile === TILE.DOOR ? "#c47a1e" : "#f2d98c";
       ctx.fillRect(ox + x * cell, oy + y * cell, Math.ceil(cell), Math.ceil(cell));
     }
+  }
+
+  if (state.trail) {
+    ctx.fillStyle = "rgba(122,70,0,0.85)";
+    for (const c of state.trail.cells) {
+      if (!explored.has(c.x + "," + c.y)) continue;
+      ctx.beginPath();
+      ctx.arc(ox + (c.x + 0.5) * cell, oy + (c.y + 0.5) * cell, Math.max(1.6, cell * 0.22), 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  for (const trap of maze.traps) {
+    if (trap.sprung || !explored.has(trap.x + "," + trap.y)) continue;
+    ctx.fillStyle = PALETTE.trap;
+    ctx.beginPath();
+    ctx.arc(ox + (trap.x + 0.5) * cell, oy + (trap.y + 0.5) * cell, Math.max(2.5, cell * 0.34), 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  for (const pad of maze.portals) {
+    if (!explored.has(pad.x + "," + pad.y)) continue;
+    const px2 = ox + (pad.x + 0.5) * cell;
+    const py2 = oy + (pad.y + 0.5) * cell;
+    ctx.fillStyle = PALETTE.portal;
+    ctx.beginPath();
+    ctx.arc(px2, py2, Math.max(4, cell * 0.55), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold " + Math.max(8, cell * 0.75) + "px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(pad.label, px2, py2 + cell * 0.28);
+  }
+  for (const f of maze.flares) {
+    if (f.taken || !explored.has(f.x + "," + f.y)) continue;
+    ctx.fillStyle = PALETTE.flare;
+    ctx.beginPath();
+    ctx.arc(ox + (f.x + 0.5) * cell, oy + (f.y + 0.5) * cell, Math.max(3, cell * 0.4), 0, Math.PI * 2);
+    ctx.fill();
   }
 
   const exitKnown = explored.has(maze.exit.x + "," + maze.exit.y);
@@ -90,41 +136,29 @@ export function drawMinimap(ctx, rect, state) {
   const py = oy + (player.drawY + 0.5) * cell;
   ctx.fillStyle = "#ffffff";
   ctx.beginPath();
-  ctx.arc(px, py, Math.max(4.5, cell * 0.62), 0, Math.PI * 2);
+  ctx.arc(px, py, Math.max(5.5, cell * 0.72), 0, Math.PI * 2);
   ctx.fill();
   ctx.fillStyle = PALETTE.player;
   ctx.beginPath();
-  ctx.arc(px, py, Math.max(3, cell * 0.42), 0, Math.PI * 2);
+  ctx.arc(px, py, Math.max(3.5, cell * 0.5), 0, Math.PI * 2);
   ctx.fill();
 
   ctx.textAlign = "left";
-  ctx.font = "15px system-ui, sans-serif";
-  ctx.fillStyle = PALETTE.muted;
+  ctx.font = "13px system-ui, sans-serif";
   const legendY = rect.y + rect.h - 34;
-  ctx.fillStyle = PALETTE.player;
-  ctx.beginPath();
-  ctx.arc(rect.x + 22, legendY - 5, 6, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = PALETTE.text;
-  ctx.fillText("You", rect.x + 34, legendY);
-  ctx.fillStyle = PALETTE.exit;
-  ctx.beginPath();
-  ctx.arc(rect.x + 96, legendY - 5, 6, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = PALETTE.text;
-  ctx.fillText("Exit", rect.x + 108, legendY);
-  ctx.fillStyle = PALETTE.key;
-  ctx.beginPath();
-  ctx.arc(rect.x + 160, legendY - 5, 6, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = PALETTE.text;
-  ctx.fillText(heldKeys.length > 0 ? "Key held!" : "Key", rect.x + 172, legendY);
-  ctx.fillStyle = PALETTE.wisp;
-  ctx.beginPath();
-  ctx.arc(rect.x + 252, legendY - 5, 6, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = PALETTE.text;
-  ctx.fillText("Wisp", rect.x + 264, legendY);
+  const legendItem = (x, color, label) => {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(rect.x + x, legendY - 5, 5.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = PALETTE.text;
+    ctx.fillText(label, rect.x + x + 10, legendY);
+  };
+  legendItem(16, PALETTE.player, "You");
+  legendItem(64, "#2eff9e", "Exit");
+  legendItem(110, "#ffd94d", heldKeys.length > 0 ? "Key held!" : "Key");
+  legendItem(198, PALETTE.wisp, "Wisp");
+  legendItem(250, PALETTE.trap, "Spikes");
 }
 
 function wallKnown(maze, explored, x, y) {

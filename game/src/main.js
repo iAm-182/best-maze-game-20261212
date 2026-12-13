@@ -1,25 +1,29 @@
 // Lumen Labyrinth: game orchestration — states, fog of war, pickups, route
-// tools (portal pairs, lantern flares, breadcrumbs), hazards, scoring, level
-// flow, and deterministic screenshot scenes for the entry photos.
+// tools (portal pairs, lantern flares, breadcrumbs), lever gates that reroute
+// the maze, lamp oil that dims the light as you walk, hazards, scoring,
+// twelve-vault campaign flow, and deterministic screenshot scenes.
 
 import { generateMaze, shortestPath, floodDistances, isWalkable, TILE } from "./maze-generator.js";
 import { BreadcrumbTrail, portalPadAt, portalTwinOf, lanternFlareAt, isDeadEndCell, nearestDeadEndSteps, PORTAL_SCORE, FLARE_SCORE, FLARE_SECONDS, FLARE_BONUS_RADIUS, FLARE_REVEAL_RADIUS, DEAD_END_TIME_PENALTY, DEAD_END_WARNING_STEPS } from "./route-tools.js";
+import { leverAt, gateAt, toggleGateLever, LEVER_SCORE } from "./levers.js";
+import { OIL_MAX, OIL_LOW, OIL_SCORE, drainLampOil, refillLampOil, lightRadiusForOil, oilFlaskAt } from "./lamp-oil.js";
+import { campaignNodeAt } from "./campaign.js";
 import { levelFor, parTimeSeconds, ratingFor } from "./levels.js";
 import { Player } from "./player.js";
 import { Wisp, trapAt, TRAP_TIME_PENALTY, WISP_TIME_PENALTY } from "./hazards.js";
 import { MazeRenderer, PALETTE, roundRect } from "./renderer.js";
 import { drawMinimap, exploredPercent } from "./minimap.js";
-import { drawTopBar, drawObjectivePanel, drawMenuOverlay, drawPauseOverlay, drawFinishOverlay, drawButton, formatTime } from "./hud.js";
+import { drawTopBar, drawObjectivePanel, drawMenuOverlay, drawPauseOverlay, drawFinishOverlay, drawButton, formatTime, CAMPAIGN_MAP_RECT } from "./hud.js";
 import { InputHandler } from "./input.js";
 import { SoundBank } from "./audio.js";
 import { ParticleSystem } from "./particles.js";
 
 const W = 1280;
 const H = 800;
-const TOP_BAR = { x: 16, y: 12, w: 1248, h: 76 };
-const MAZE_VIEW = { x: 16, y: 100, w: 916, h: 688 };
-const MINIMAP_RECT = { x: 948, y: 100, w: 316, h: 380 };
-const OBJECTIVE_RECT = { x: 948, y: 492, w: 316, h: 296 };
+const TOP_BAR = { x: 16, y: 12, w: 1248, h: 84 };
+const MAZE_VIEW = { x: 16, y: 104, w: 916, h: 684 };
+const MINIMAP_RECT = { x: 948, y: 104, w: 316, h: 376 };
+const OBJECTIVE_RECT = { x: 948, y: 488, w: 316, h: 300 };
 const VIEW_RADIUS = 7;
 
 const canvas = document.getElementById("game");
@@ -58,10 +62,14 @@ const state = {
   bumpCooldown: 0,
   trail: new BreadcrumbTrail(),
   flareTimer: 0,
+  oil: OIL_MAX,
+  lightRadius: 7,
+  oilWarned: false,
+  hoveredVault: -1,
   portalArmed: true,
   deadEndSteps: -1,
   visitedDeadEnds: new Set(),
-  stats: { wrongTurns: 0, portalsUsed: 0, flaresLit: 0 },
+  stats: { wrongTurns: 0, portalsUsed: 0, flaresLit: 0, leversPulled: 0, oilsGot: 0 },
 };
 
 state.particles = particles;
@@ -69,23 +77,30 @@ state.particles = particles;
 let hoveredButtonId = null;
 let lastTimestamp = 0;
 
+// One open-set for every blocker: unlocked doors plus lever gates already
+// raised. Pathfinding, fog and wisps all read the maze through this set, so
+// a gate reroutes everyone the moment its lever is pulled.
 function openDoorSet(includeHeldKeys) {
   const set = new Set();
   for (const d of state.maze.doors) {
     if (d.open) set.add(d.x + "," + d.y);
     else if (includeHeldKeys && state.heldKeys.includes(d.id)) set.add(d.x + "," + d.y);
   }
+  for (const g of state.maze.gates) {
+    if (g.open) set.add(g.x + "," + g.y);
+  }
   return set;
 }
 
 function currentViewRadius() {
-  return VIEW_RADIUS + (state.flareTimer > 0 ? FLARE_BONUS_RADIUS : 0);
+  return lightRadiusForOil(state.oil) + (state.flareTimer > 0 ? FLARE_BONUS_RADIUS : 0);
 }
 
 function computeVisible() {
   const maze = state.maze;
   const dist = floodDistances(maze.grid, maze.cols, maze.rows, { x: state.player.cellX, y: state.player.cellY }, openDoorSet(false));
   const radius = currentViewRadius();
+  state.lightRadius = lightRadiusForOil(state.oil);
   const visible = new Set();
   for (let y = 0; y < maze.rows; y++) {
     for (let x = 0; x < maze.cols; x++) {
@@ -124,10 +139,13 @@ function startLevel(index) {
   state.trail.clear();
   state.trail.recordStep(state.maze.start.x, state.maze.start.y);
   state.flareTimer = 0;
+  state.oil = OIL_MAX;
+  state.lightRadius = lightRadiusForOil(state.oil);
+  state.oilWarned = false;
   state.portalArmed = true;
   state.deadEndSteps = -1;
   state.visitedDeadEnds = new Set();
-  state.stats = { wrongTurns: 0, portalsUsed: 0, flaresLit: 0 };
+  state.stats = { wrongTurns: 0, portalsUsed: 0, flaresLit: 0, leversPulled: 0, oilsGot: 0 };
   particles.clear();
   renderer.layoutFor(state.maze, MAZE_VIEW);
   renderer.snapCamera(state.player, state.maze);
@@ -159,6 +177,17 @@ function canEnter(x, y) {
       return false;
     }
   }
+  if (maze.grid[y][x] === TILE.GATE) {
+    const gate = gateAt(maze.gates, x, y);
+    if (gate && !gate.open) {
+      if (state.bumpCooldown <= 0) {
+        sounds.bump();
+        showMessage("Gate " + (gate.id + 1) + " is shut! Pull lever " + (gate.id + 1) + " to raise it.", PALETTE.lever);
+        state.bumpCooldown = 0.6;
+      }
+      return false;
+    }
+  }
   return isWalkable(maze.grid, x, y, openDoorSet(false));
 }
 
@@ -166,7 +195,43 @@ function onArriveCell(x, y) {
   const maze = state.maze;
   sounds.step();
   state.trail.recordStep(x, y);
+  // Every step burns lamp oil; the light radius steps down as the gauge
+  // falls, so a wrong turn costs sight as well as time.
+  state.oil = drainLampOil(state.oil);
+  if (state.oil <= OIL_LOW && !state.oilWarned) {
+    state.oilWarned = true;
+    showMessage("Lamp oil low — the light is shrinking! Find an oil flask.", PALETTE.oil);
+    sounds.oilLow();
+  }
+  if (state.oil > OIL_LOW + 10) state.oilWarned = false;
   computeVisible();
+
+  const lever = leverAt(maze.levers, x, y);
+  if (lever) {
+    const gate = toggleGateLever(lever, maze.gates);
+    if (gate) {
+      state.stats.leversPulled++;
+      state.score += LEVER_SCORE;
+      sounds.lever();
+      showMessage("Lever " + (lever.id + 1) + " pulled — gate " + (gate.id + 1) + " rises! A new route opens. +" + LEVER_SCORE, PALETTE.lever);
+      particles.burst(x, y, ["#8ef2f8", "#00b8c4", "#ffffff"], 22, 3);
+      particles.burst(gate.x, gate.y, ["#8ef2f8", "#ffffff"], 18, 3);
+      revealAround(gate, 2);
+      computeVisible();
+    }
+  }
+
+  const flask = oilFlaskAt(maze.oils, x, y);
+  if (flask) {
+    flask.taken = true;
+    state.oil = refillLampOil(state.oil);
+    state.stats.oilsGot++;
+    state.score += OIL_SCORE;
+    sounds.oil();
+    showMessage("Lamp oil refilled — the light blooms again! +" + OIL_SCORE, PALETTE.oil);
+    particles.burst(x, y, ["#ffc98a", "#ff9d00", "#ffffff"], 20, 3);
+    computeVisible();
+  }
 
   const flare = lanternFlareAt(maze.flares, x, y);
   if (flare) {
@@ -336,11 +401,11 @@ function update(dt) {
 function currentButtons() {
   const cx = W / 2;
   if (state.mode === "menu") {
-    if (state.helpOpen) return [{ id: "close-help", label: "Back", primary: true, rect: { x: cx - 130, y: 600, w: 260, h: 56 } }];
+    if (state.helpOpen) return [{ id: "close-help", label: "Back", primary: true, rect: { x: cx - 130, y: 632, w: 260, h: 54 } }];
     return [
-      { id: "play", label: "▶  Play", primary: true, rect: { x: cx - 150, y: 360, w: 300, h: 62 } },
-      { id: "help", label: "How to Play", primary: false, rect: { x: cx - 150, y: 438, w: 300, h: 56 } },
-      { id: "level3", label: "Jump to Level 3 (Wisp!)", primary: false, rect: { x: cx - 150, y: 508, w: 300, h: 56 } },
+      { id: "play", label: "▶  Play Campaign", primary: true, rect: { x: cx - 320, y: 502, w: 300, h: 58 } },
+      { id: "help", label: "How to Play", primary: false, rect: { x: cx + 20, y: 502, w: 300, h: 58 } },
+      { id: "act2", label: "Jump to Act II — Levers & Oil", primary: false, rect: { x: cx - 320, y: 574, w: 640, h: 54 } },
     ];
   }
   if (state.mode === "paused") {
@@ -352,8 +417,8 @@ function currentButtons() {
   }
   if (state.mode === "finished") {
     return [
-      { id: "next", label: "Next Level →", primary: true, rect: { x: cx - 300, y: 640, w: 280, h: 58 } },
-      { id: "replay", label: "Replay Level", primary: false, rect: { x: cx + 20, y: 640, w: 280, h: 58 } },
+      { id: "next", label: "Next Vault →", primary: true, rect: { x: cx - 300, y: 666, w: 280, h: 56 } },
+      { id: "replay", label: "Replay Vault", primary: false, rect: { x: cx + 20, y: 666, w: 280, h: 56 } },
     ];
   }
   return [];
@@ -362,7 +427,7 @@ function currentButtons() {
 function drawHelpPanel() {
   ctx.fillStyle = "rgba(5,8,18,0.88)";
   ctx.fillRect(0, 0, W, H);
-  const panel = { x: W / 2 - 380, y: 64, w: 760, h: 526 };
+  const panel = { x: W / 2 - 380, y: 48, w: 760, h: 570 };
   ctx.fillStyle = PALETTE.panel;
   roundRect(ctx, panel.x, panel.y, panel.w, panel.h, 16);
   ctx.fill();
@@ -383,6 +448,10 @@ function drawHelpPanel() {
     ["Map", "The map fills in as you explore. The green arrow points"],
     ["", "toward the exit until you have seen it."],
     ["Keys", "Golden keys open locked doors blocking the way out."],
+    ["Levers", "A cyan lever raises its numbered gate — the gate"],
+    ["", "bars the escape route until you pull it."],
+    ["Lamp oil", "Every step burns oil and shrinks your light. Amber"],
+    ["", "flasks refill the lamp; detours cost sight."],
     ["Stars", "Worth +100 each, hidden in dead ends. Detours pay."],
     ["Danger", "Spike traps cost +5s. Wisps hunt you: a catch costs"],
     ["", "+10s and sends you back to the blue SAFE point."],
@@ -442,9 +511,12 @@ function activateButton(id) {
   if (id === "play") {
     state.score = 0;
     startLevel(0);
-  } else if (id === "level3") {
+  } else if (id === "act2") {
     state.score = 0;
-    startLevel(2);
+    startLevel(4);
+  } else if (id.startsWith("vault-")) {
+    state.score = 0;
+    startLevel(Number(id.slice(6)));
   } else if (id === "help") {
     state.helpOpen = true;
   } else if (id === "close-help") {
@@ -490,13 +562,21 @@ const input = new InputHandler(canvas, {
     for (const b of currentButtons()) {
       if (x >= b.rect.x && x <= b.rect.x + b.rect.w && y >= b.rect.y && y <= b.rect.y + b.rect.h) hoveredButtonId = b.id;
     }
-    canvas.style.cursor = hoveredButtonId ? "pointer" : "default";
+    state.hoveredVault = state.mode === "menu" && !state.helpOpen ? campaignNodeAt(CAMPAIGN_MAP_RECT, x, y) : -1;
+    canvas.style.cursor = hoveredButtonId || state.hoveredVault >= 0 ? "pointer" : "default";
   },
   onClick(x, y) {
     sounds.ensureContext();
     for (const b of currentButtons()) {
       if (x >= b.rect.x && x <= b.rect.x + b.rect.w && y >= b.rect.y && y <= b.rect.y + b.rect.h) {
         activateButton(b.id);
+        return;
+      }
+    }
+    if (state.mode === "menu" && !state.helpOpen) {
+      const vault = campaignNodeAt(CAMPAIGN_MAP_RECT, x, y);
+      if (vault >= 0) {
+        activateButton("vault-" + vault);
         return;
       }
     }
@@ -573,6 +653,9 @@ function pickAnchorCell(path, radius) {
     let score = 0;
     if (maze.traps.some((t) => near(t))) score += 6;
     if (maze.stars.some((s) => near(s))) score += 6;
+    if (maze.levers.some((l) => near(l))) score += 7;
+    if (maze.gates.some((g) => near(g))) score += 7;
+    if (maze.oils.some((o) => !o.taken && near(o))) score += 5;
     if (maze.flares.some((f) => near(f))) score += 2;
     if (maze.doors.some((d) => near(d))) score += 3;
     if (maze.portals.some((p) => near(p))) score += 2;
@@ -590,13 +673,52 @@ function pickAnchorCell(path, radius) {
   return best;
 }
 
+// Stage lever pulls for a screenshot: raise the first n gates, ink their
+// levers and gates onto the chart, and count the pulls like real play.
+function stageLeversPulled(count) {
+  for (const lever of state.maze.levers.slice(0, count)) {
+    toggleGateLever(lever, state.maze.gates);
+    state.stats.leversPulled++;
+    state.score += LEVER_SCORE;
+    revealAround(lever, 3);
+    const gate = state.maze.gates.find((g) => g.id === lever.id);
+    if (gate) revealAround(gate, 3);
+  }
+}
+
+function stageWispNear(path, at, wispIndex) {
+  const wisp = state.wisps[wispIndex];
+  if (!wisp) return;
+  const near = path[Math.max(0, at - 4 - wispIndex * 3)];
+  wisp.cellX = near.x;
+  wisp.cellY = near.y;
+  wisp.drawX = near.x;
+  wisp.drawY = near.y;
+  wisp.fromX = near.x;
+  wisp.fromY = near.y;
+  wisp.toX = near.x;
+  wisp.toY = near.y;
+  wisp.phase = 1.2;
+  wisp.speed = 0; // hold position for the screenshot
+  revealAround(near, VIEW_RADIUS);
+}
+
 function setupShotScene(name) {
   if (name === "cover") {
-    startLevel(1);
+    // Vault 7, The Long Dark (Act II): the cover carries the whole game at a
+    // glance — fog chart filling, gate 1 raised by its lever, a key in hand,
+    // oil gauge burning, wisp hunting, exit charted, run timed and counted.
+    startLevel(6);
     const path = state.maze.solution;
     state.flareTimer = 7.9;
+    state.oil = 64;
+    stageLeversPulled(1);
     const at = pickAnchorCell(path, VIEW_RADIUS + FLARE_BONUS_RADIUS);
-    exploreAlongPath(path, at, 5);
+    exploreAlongPath(path, at, 6);
+    // Ink the chart contiguously past the player so the cover shows a map
+    // well filled, with honest fog still holding the deep corners.
+    const far = Math.min(path.length - 1, Math.floor(path.length * 0.72));
+    for (let i = at; i <= far; i++) revealAround(path[i], 4);
     const key = state.maze.keys[0];
     if (key) {
       const keyPath = shortestPath(state.maze.grid, state.maze.cols, state.maze.rows, state.maze.start, key, openDoorSet(true));
@@ -605,32 +727,46 @@ function setupShotScene(name) {
       state.heldKeys = [key.id];
       state.score += 50;
     }
-    // Reveal just enough that the exit, door and portals register as discovered;
-    // the rest stays honest fog, so the explored % matches what the eye sees.
+    // Keep the player's own labels clean: a flask underfoot reads as clutter.
+    for (const o of state.maze.oils) {
+      if (Math.abs(o.x - path[at].x) + Math.abs(o.y - path[at].y) <= 1) o.taken = true;
+    }
+    // Reveal just enough that the exit, doors, gates, levers and portals
+    // register as discovered; the rest stays honest fog.
     revealAround(state.maze.exit, 2);
     for (const d of state.maze.doors) revealAround(d, 2);
     for (const pad of state.maze.portals) revealAround(pad, 2);
+    for (const g of state.maze.gates) revealAround(g, 2);
+    for (const l of state.maze.levers) revealAround(l, 2);
+    for (const o of state.maze.oils) revealAround(o, 1);
     state.player.teleportTo(path[at]);
     stageWrongTurnDetour(path[at]);
     state.trail.recordStep(path[at].x, path[at].y);
-    state.player.moves = at + 14;
-    state.elapsed = 47.3;
-    state.starsGot = 2;
-    state.score += 200;
+    state.player.moves = at + 26;
+    state.elapsed = 96.4;
+    state.starsGot = 3;
+    state.score += 620;
     state.stats.flaresLit = 1;
     state.stats.portalsUsed = 1;
-    markStarsTaken(2, path[at]);
+    state.stats.oilsGot = 1;
+    markStarsTaken(3, path[at]);
     if (state.maze.flares[0]) state.maze.flares[0].taken = true;
+    if (state.maze.oils[0]) state.maze.oils[0].taken = true;
+    stageWispNear(path, at, 0);
     computeVisible();
     renderer.snapCamera(state.player, state.maze);
-    showMessage("Lantern flare lit — portal A swaps your route!", PALETTE.flare);
-  } else if (name === "keydoor") {
-    // Level 4 Ember Vaults: two keys, portal pairs A and B, a hunting wisp.
-    startLevel(3);
+    showMessage("Gate 1 raised! Lever 2 still bars the deep route — mind the oil.", PALETTE.lever);
+  } else if (name === "levergate") {
+    // Vault 8, Sunken Bellworks: the lever moment — player beside lever 2,
+    // its shut gate charted ahead, oil gauge amber, a wisp closing in.
+    startLevel(7);
     const path = state.maze.solution;
     state.flareTimer = 7.9;
-    const at = pickAnchorCell(path, VIEW_RADIUS + FLARE_BONUS_RADIUS);
-    exploreAlongPath(path, at);
+    state.oil = 38;
+    stageLeversPulled(1);
+    const lever = state.maze.levers[1] || state.maze.levers[0];
+    const leverPath = shortestPath(state.maze.grid, state.maze.cols, state.maze.rows, state.maze.start, lever, openDoorSet(true));
+    exploreAlongPath(leverPath, leverPath.length - 1);
     const key = state.maze.keys[0];
     if (key) {
       const keyPath = shortestPath(state.maze.grid, state.maze.cols, state.maze.rows, state.maze.start, key, openDoorSet(true));
@@ -639,58 +775,69 @@ function setupShotScene(name) {
       state.heldKeys = [key.id];
       state.score += 50;
     }
+    const gate = state.maze.gates.find((g) => g.id === lever.id);
+    if (gate) revealAround(gate, 3);
     revealAround(state.maze.exit, 2);
     for (const pad of state.maze.portals) revealAround(pad, 2);
     for (const d of state.maze.doors) revealAround(d, 2);
-    state.player.teleportTo(path[at]);
-    stageWrongTurnDetour(path[Math.max(0, at - 3)]);
-    state.trail.recordStep(path[at].x, path[at].y);
+    for (const o of state.maze.oils) revealAround(o, 1);
+    const beside = leverPath[Math.max(0, leverPath.length - 2)];
+    state.player.teleportTo(beside);
+    stageWrongTurnDetour(leverPath[Math.max(0, leverPath.length - 5)]);
+    state.trail.recordStep(beside.x, beside.y);
     state.stats.portalsUsed = 2;
     state.stats.flaresLit = 1;
-    state.player.moves = at + 21;
-    state.elapsed = 83.6;
-    state.starsGot = 3;
-    state.score += 300;
-    markStarsTaken(3, path[at]);
+    state.stats.oilsGot = 1;
+    state.player.moves = leverPath.length + 24;
+    state.elapsed = 118.7;
+    state.starsGot = 4;
+    state.score += 780;
+    markStarsTaken(4, beside);
     if (state.maze.flares[0]) state.maze.flares[0].taken = true;
-    if (state.wisps[0]) {
-      const near = path[Math.max(0, at - 4)];
-      state.wisps[0].cellX = near.x;
-      state.wisps[0].cellY = near.y;
-      state.wisps[0].drawX = near.x;
-      state.wisps[0].drawY = near.y;
-      state.wisps[0].fromX = near.x;
-      state.wisps[0].fromY = near.y;
-      state.wisps[0].toX = near.x;
-      state.wisps[0].toY = near.y;
-      state.wisps[0].speed = 0; // hold position for the screenshot
-      revealAround(near, VIEW_RADIUS);
+    if (state.maze.oils[0]) state.maze.oils[0].taken = true;
+    // Hold the wisp several corridors back so the hunt reads without
+    // covering the player or the lever label.
+    let wispAt = leverPath.length - 1;
+    for (let i = leverPath.length - 1; i >= 0; i--) {
+      if (Math.abs(leverPath[i].x - beside.x) + Math.abs(leverPath[i].y - beside.y) >= 5) {
+        wispAt = i;
+        break;
+      }
     }
+    stageWispNear(leverPath, wispAt + 4, 0);
     computeVisible();
     renderer.snapCamera(state.player, state.maze);
-    showMessage("The wisp is hunting you!", PALETTE.wisp);
+    showMessage("Gate " + (lever.id + 1) + " bars the exit — pull lever " + (lever.id + 1) + "! The wisp is coming.", PALETTE.lever);
   } else if (name === "finish") {
-    startLevel(1);
+    // Vault 8 cleared: the finish lands with Act II complete, all gates
+    // raised, oil to spare and the campaign strip showing eight vaults done.
+    startLevel(7);
+    stageLeversPulled(state.maze.levers.length);
     exploreAlongPath(state.maze.solution, state.maze.solution.length - 1);
     stageWrongTurnDetour(state.maze.solution[Math.floor(state.maze.solution.length * 0.3)]);
     stageWrongTurnDetour(state.maze.solution[Math.floor(state.maze.solution.length * 0.65)]);
-    state.stats.portalsUsed = 1;
-    state.stats.flaresLit = 1;
+    state.stats.portalsUsed = 2;
+    state.stats.flaresLit = 2;
+    state.stats.oilsGot = 2;
+    state.oil = 57;
     for (const pad of state.maze.portals) revealAround(pad, 5);
+    for (const l of state.maze.levers) revealAround(l, 3);
     state.player.teleportTo(state.maze.exit);
-    state.player.moves = state.maze.solution.length + 18;
-    state.elapsed = 58.4;
-    state.starsGot = 3;
-    state.score = 350;
-    state.maze.stars.slice(0, 3).forEach((s) => { s.taken = true; });
+    state.player.moves = state.maze.solution.length + 31;
+    state.elapsed = 132.6;
+    state.starsGot = 6;
+    state.score = 1680;
+    state.maze.stars.slice(0, 6).forEach((s) => { s.taken = true; });
     for (const d of state.maze.doors) d.open = true;
     computeVisible();
     renderer.snapCamera(state.player, state.maze);
     finishLevel();
   } else if (name === "depth") {
-    // Level 6 The Long Dark: the densest maze, two wisps, three flares — depth
-    // shown as gameplay instead of a dark menu.
-    startLevel(5);
+    // Vault 12, Heart of Lumen: the deepest act as gameplay — four wisps,
+    // four lever gates, oil burning low in the densest maze of the campaign.
+    startLevel(11);
+    state.oil = 44;
+    stageLeversPulled(2);
     const path = state.maze.solution;
     state.flareTimer = 7.9;
     const at = pickAnchorCell(path, VIEW_RADIUS + FLARE_BONUS_RADIUS);
@@ -711,30 +858,24 @@ function setupShotScene(name) {
     stageWrongTurnDetour(path[at]);
     stageWrongTurnDetour(path[Math.max(0, at - 6)]);
     state.trail.recordStep(path[at].x, path[at].y);
-    state.stats.portalsUsed = 2;
+    state.stats.portalsUsed = 3;
     state.stats.flaresLit = 2;
-    state.player.moves = at + 34;
-    state.elapsed = 141.2;
-    state.starsGot = 4;
-    state.score += 450;
-    markStarsTaken(4, path[at]);
+    state.stats.oilsGot = 2;
+    state.player.moves = at + 47;
+    state.elapsed = 187.9;
+    state.starsGot = 6;
+    state.score += 1240;
+    markStarsTaken(6, path[at]);
     if (state.maze.flares[0]) state.maze.flares[0].taken = true;
-    state.wisps.forEach((wisp, i) => {
-      const near = path[Math.max(0, at - 3 - i * 3)];
-      wisp.cellX = near.x;
-      wisp.cellY = near.y;
-      wisp.drawX = near.x;
-      wisp.drawY = near.y;
-      wisp.fromX = near.x;
-      wisp.fromY = near.y;
-      wisp.toX = near.x;
-      wisp.toY = near.y;
-      wisp.speed = 0; // hold position for the screenshot
-      revealAround(near, VIEW_RADIUS);
-    });
+    if (state.maze.oils[0]) state.maze.oils[0].taken = true;
+    for (const g of state.maze.gates) revealAround(g, 2);
+    for (const l of state.maze.levers) revealAround(l, 2);
+    for (const o of state.maze.oils) revealAround(o, 1);
+    stageWispNear(path, at, 0);
+    stageWispNear(path, at, 1);
     computeVisible();
     renderer.snapCamera(state.player, state.maze);
-    showMessage("Level 6 — two wisps hunt the Long Dark!", PALETTE.wisp);
+    showMessage("Vault 12 — the Heart of Lumen. Oil low, wisps hunting, gates ahead!", PALETTE.wisp);
   } else if (name === "menu") {
     startLevel(2);
     for (let y = 0; y < state.maze.rows; y++) {

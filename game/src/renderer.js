@@ -1,5 +1,6 @@
 // Canvas rendering of the maze world: walls, floors, fog of war, the exit beacon,
-// doors, keys, stars, traps, wisps and the lantern-carrying player.
+// doors, lever gates, lamp-oil flasks, keys, stars, traps, wisps and the
+// lantern-carrying player whose glow shrinks as the oil burns down.
 
 import { TILE } from "./maze-generator.js";
 
@@ -31,6 +32,12 @@ export const PALETTE = {
   portal: "#7b3ff2",
   portalDark: "#3d1478",
   flare: "#ff9d00",
+  lever: "#00b8c4",
+  leverDark: "#065a61",
+  gate: "#5b6b8c",
+  gateDark: "#232c42",
+  oil: "#ff7a1a",
+  oilDark: "#7a3400",
   breadcrumb: "#8a5a00",
   deadEnd: "#e85d04",
   text: "#ffffff",
@@ -120,7 +127,7 @@ export class MazeRenderer {
     for (const w of wisps) this.drawWisp(ctx, w, state);
     this.drawPlayer(ctx, player, state);
     particles.draw(ctx, (x, y) => this.worldToScreen(x, y), this.tile);
-    this.drawLanternGlow(ctx, player, state.flareTimer > 0);
+    this.drawLanternGlow(ctx, player, state.flareTimer > 0, state.lightRadius || 7);
     ctx.restore();
     ctx.strokeStyle = PALETTE.panelEdge;
     ctx.lineWidth = 2;
@@ -467,6 +474,103 @@ export class MazeRenderer {
       const s = this.worldToScreen(flare.x, flare.y);
       this.drawLanternFlare(ctx, s, t);
     }
+    for (const gate of maze.gates) {
+      if (!explored.has(this.cellKey(gate.x, gate.y))) continue;
+      const s = this.worldToScreen(gate.x, gate.y);
+      this.drawLeverGate(ctx, s, t, gate);
+    }
+    for (const lever of maze.levers) {
+      if (!explored.has(this.cellKey(lever.x, lever.y))) continue;
+      const s = this.worldToScreen(lever.x, lever.y);
+      const gate = maze.gates.find((g) => g.id === lever.id);
+      this.drawGateLever(ctx, s, t, lever, gate);
+    }
+    for (const flask of maze.oils) {
+      if (flask.taken || !visible.has(this.cellKey(flask.x, flask.y))) continue;
+      const s = this.worldToScreen(flask.x, flask.y);
+      this.drawOilFlask(ctx, s, t);
+    }
+  }
+
+  // A barred gate wears its lever's number and state: cyan bars and
+  // "GATE n SHUT" while closed, lifted bars and "GATE n OPEN" once raised.
+  drawLeverGate(ctx, s, t, gate) {
+    const w = t * 0.92;
+    const h = t * 0.92;
+    ctx.fillStyle = gate.open ? "rgba(35,44,66,0.35)" : PALETTE.gateDark;
+    roundRect(ctx, s.x - w / 2, s.y - h / 2, w, h, 4);
+    ctx.fill();
+    ctx.strokeStyle = PALETTE.lever;
+    ctx.lineWidth = Math.max(2, t * 0.07);
+    ctx.strokeRect(s.x - w / 2, s.y - h / 2, w, h);
+    const barTop = gate.open ? s.y - h / 2 : s.y - h * 0.28;
+    const barBottom = gate.open ? s.y - h * 0.22 : s.y + h * 0.3;
+    ctx.strokeStyle = gate.open ? "#9fd8de" : PALETTE.lever;
+    ctx.lineWidth = Math.max(2.5, t * 0.09);
+    for (let i = -1; i <= 1; i++) {
+      ctx.beginPath();
+      ctx.moveTo(s.x + i * t * 0.24, barTop);
+      ctx.lineTo(s.x + i * t * 0.24, barBottom);
+      ctx.stroke();
+    }
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold " + Math.max(11, t * 0.3) + "px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(String(gate.id + 1), s.x, s.y + t * 0.42);
+    this.drawLabelPill(ctx, s.x, s.y - t * 0.64, gate.open ? "GATE " + (gate.id + 1) + " OPEN" : "GATE " + (gate.id + 1) + " SHUT", gate.open ? "#b8ffe9" : "#8ef2f8");
+  }
+
+  // The lever handle leans toward its gate's state and its label names the
+  // gate it raises, so the route change is planned, not guessed.
+  drawGateLever(ctx, s, t, lever, gate) {
+    const open = gate ? gate.open : lever.pulled;
+    ctx.fillStyle = PALETTE.leverDark;
+    roundRect(ctx, s.x - t * 0.3, s.y + t * 0.14, t * 0.6, t * 0.2, 4);
+    ctx.fill();
+    ctx.strokeStyle = PALETTE.lever;
+    ctx.lineWidth = Math.max(2, t * 0.05);
+    ctx.stroke();
+    const lean = open ? t * 0.2 : -t * 0.2;
+    ctx.strokeStyle = "#e8fbff";
+    ctx.lineWidth = Math.max(3, t * 0.1);
+    ctx.beginPath();
+    ctx.moveTo(s.x, s.y + t * 0.16);
+    ctx.lineTo(s.x + lean, s.y - t * 0.24);
+    ctx.stroke();
+    ctx.fillStyle = open ? "#2eff9e" : "#ff5a5a";
+    ctx.beginPath();
+    ctx.arc(s.x + lean, s.y - t * 0.28, t * 0.13, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = Math.max(1.5, t * 0.04);
+    ctx.stroke();
+    this.drawLabelPill(ctx, s.x, s.y - t * 0.56, open ? "LEVER " + (lever.id + 1) + " ✓" : "PULL LEVER " + (lever.id + 1), open ? "#b8ffe9" : "#8ef2f8");
+  }
+
+  // Amber oil flask with a bright drop: the refill the shrinking lamp needs.
+  drawOilFlask(ctx, s, t) {
+    const bob = Math.sin(this.time * 3 + s.y) * t * 0.04;
+    const glow = ctx.createRadialGradient(s.x, s.y + bob, 2, s.x, s.y + bob, t * 0.65);
+    glow.addColorStop(0, "rgba(255,150,40,0.5)");
+    glow.addColorStop(1, "rgba(255,150,40,0)");
+    ctx.fillStyle = glow;
+    ctx.fillRect(s.x - t * 0.65, s.y + bob - t * 0.65, t * 1.3, t * 1.3);
+    ctx.fillStyle = PALETTE.oil;
+    roundRect(ctx, s.x - t * 0.17, s.y - t * 0.14 + bob, t * 0.34, t * 0.44, t * 0.09);
+    ctx.fill();
+    ctx.strokeStyle = PALETTE.oilDark;
+    ctx.lineWidth = Math.max(2, t * 0.05);
+    ctx.stroke();
+    ctx.fillStyle = PALETTE.oilDark;
+    ctx.fillRect(s.x - t * 0.07, s.y - t * 0.26 + bob, t * 0.14, t * 0.13);
+    ctx.fillStyle = "#fff3d6";
+    ctx.beginPath();
+    ctx.moveTo(s.x, s.y - t * 0.06 + bob);
+    ctx.lineTo(s.x + t * 0.08, s.y + t * 0.1 + bob);
+    ctx.lineTo(s.x - t * 0.08, s.y + t * 0.1 + bob);
+    ctx.closePath();
+    ctx.fill();
+    this.drawLabelPill(ctx, s.x, s.y - t * 0.5 + bob, "LAMP OIL", "#ffc98a");
   }
 
   drawDoor(ctx, s, t, door, hasKey) {
@@ -654,9 +758,11 @@ export class MazeRenderer {
     }
   }
 
-  drawLanternGlow(ctx, player, flareLit) {
+  // The lantern glow tracks the oil-fed light radius, so a shrinking lamp is
+  // something the player sees closing in, not just a number on the HUD.
+  drawLanternGlow(ctx, player, flareLit, lightRadius) {
     const s = this.worldToScreen(player.drawX, player.drawY);
-    const r = this.tile * (flareLit ? 5.6 : 3.2);
+    const r = this.tile * (flareLit ? 5.6 : 1.6 + lightRadius * 0.24);
     const grad = ctx.createRadialGradient(s.x, s.y, 10, s.x, s.y, r);
     grad.addColorStop(0, flareLit ? "rgba(255,214,110,0.26)" : "rgba(255,200,90,0.14)");
     grad.addColorStop(1, "rgba(255,200,90,0)");

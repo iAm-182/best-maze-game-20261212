@@ -46,6 +46,9 @@ export class SoundBank {
   caught() { this.blip(520, 0.4, "square", 0.1, 130); }
   checkpoint() { this.blip(523, 0.18, "sine", 0.1, 784); }
   portal() { this.blip(392, 0.3, "sine", 0.12, 1175); }
+  lever() { this.blip(240, 0.22, "square", 0.09, 480); setTimeout(() => this.blip(880, 0.18, "triangle", 0.1), 120); }
+  oil() { this.blip(523, 0.16, "sine", 0.11, 1047); }
+  oilLow() { this.blip(330, 0.25, "triangle", 0.1, 220); }
   flare() { this.blip(784, 0.22, "triangle", 0.12, 1568); }
   deadEnd() { this.blip(196, 0.16, "triangle", 0.08, 147); }
   win() {

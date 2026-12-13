@@ -1,10 +1,12 @@
 // Procedural maze generation: recursive backtracker, braiding, and placement of
-// the exit, keys, doors, stars, traps, checkpoints, portal pairs and lantern
-// flares on the carved corridors.
+// the exit, keys, doors, lever gates, lamp-oil flasks, stars, traps,
+// checkpoints, portal pairs and lantern flares on the carved corridors.
 
 import { makeRng, shuffleInPlace, pickRandom } from "./rng.js";
+import { placeLeversAndGates } from "./levers.js";
+import { placeOilFlasks } from "./lamp-oil.js";
 
-export const TILE = { WALL: 0, FLOOR: 1, DOOR: 2 };
+export const TILE = { WALL: 0, FLOOR: 1, DOOR: 2, GATE: 3 };
 
 export function generateMaze(level) {
   const rng = makeRng(level.seed);
@@ -33,6 +35,9 @@ export function generateMaze(level) {
     solution,
     keys: placed.keys,
     doors: placed.doors,
+    levers: placed.levers,
+    gates: placed.gates,
+    oils: placed.oils,
     stars: placed.stars,
     traps: placed.traps,
     checkpoint: placed.checkpoint,
@@ -108,7 +113,9 @@ export function isWalkable(grid, x, y, openDoors) {
   if (!grid[y] || grid[y][x] === undefined) return false;
   const t = grid[y][x];
   if (t === TILE.FLOOR) return true;
-  if (t === TILE.DOOR) return openDoors ? openDoors.has(x + "," + y) : false;
+  // Locked doors and shut lever gates share the open-set: a cell is walkable
+  // only when its door was unlocked or its gate was raised by its lever.
+  if (t === TILE.DOOR || t === TILE.GATE) return openDoors ? openDoors.has(x + "," + y) : false;
   return false;
 }
 
@@ -253,6 +260,11 @@ function placeFeatures(grid, cols, rows, level, rng, start, exit, solution) {
     }
   }
 
+  // Lever gates go in before the optional pickups so their levers claim the
+  // reachable side corridors first and the escape route stays solvable.
+  const leverGates = placeLeversAndGates(grid, cols, rows, level, start, solution, doors, deadEnds, branches, used, floodDistances, TILE);
+  const oils = placeOilFlasks(level, used, branches, deadEnds);
+
   const stars = [];
   for (let i = 0; i < level.stars; i++) {
     const c = take(deadEnds) || take(branches);
@@ -276,19 +288,22 @@ function placeFeatures(grid, cols, rows, level, rng, start, exit, solution) {
     if (c) wispSpawns.push(c);
   }
 
-  const portals = placePortalPairs(grid, cols, rows, level, rng, start, solution, used, branches, deadEnds, checkpoint, doors);
+  const portals = placePortalPairs(grid, cols, rows, level, rng, start, solution, used, branches, deadEnds, checkpoint, doors, leverGates.gates);
   const flares = placeLanternFlares(level, used, branches, deadEnds);
 
-  return { keys, doors, stars, traps, checkpoint, wispSpawns, portals, flares };
+  return { keys, doors, levers: leverGates.levers, gates: leverGates.gates, oils, stars, traps, checkpoint, wispSpawns, portals, flares };
 }
 
-function placePortalPairs(grid, cols, rows, level, rng, start, solution, used, branches, deadEnds, checkpoint, doors) {
+function placePortalPairs(grid, cols, rows, level, rng, start, solution, used, branches, deadEnds, checkpoint, doors, gates) {
   const portals = [];
   const pairCount = level.portals || 0;
   if (pairCount <= 0) return portals;
+  // Distances treat every blocker as openable, while the depth map counts
+  // doors and lever gates alike as partitions a portal pair must not straddle.
   const doorsOpen = new Set(doors.map((d) => d.x + "," + d.y));
+  for (const g of gates) doorsOpen.add(g.x + "," + g.y);
   const distFromStart = floodDistances(grid, cols, rows, start, doorsOpen);
-  const doorDepth = doorDepthByCell(grid, cols, rows, start, doors);
+  const doorDepth = doorDepthByCell(grid, cols, rows, start, doors, gates);
   const minGap = Math.max(10, Math.floor(solution.length * 0.3));
   const pool = [];
   for (const c of branches.concat(deadEnds)) {
@@ -296,6 +311,21 @@ function placePortalPairs(grid, cols, rows, level, rng, start, solution, used, b
     if (used.has(k)) continue;
     if (c.x === checkpoint.x && c.y === checkpoint.y) continue;
     pool.push(c);
+  }
+  // Side pockets run dry in small vaults once levers, oil and stars claim
+  // them; top the pool up with plain corridor cells so portal pairs still
+  // land in every vault that asks for them.
+  if (pool.length < 10) {
+    const inPool = new Set(pool.map((c) => c.x + "," + c.y));
+    for (let y = 1; y < rows - 1; y++) {
+      for (let x = 1; x < cols - 1; x++) {
+        const k = x + "," + y;
+        if (grid[y][x] !== TILE.FLOOR || used.has(k) || inPool.has(k)) continue;
+        if (x === checkpoint.x && y === checkpoint.y) continue;
+        if (distFromStart[y][x] < 6) continue;
+        pool.push({ x, y });
+      }
+    }
   }
   shuffleInPlace(rng, pool);
   for (let pair = 0; pair < pairCount; pair++) {
@@ -309,7 +339,9 @@ function placePortalPairs(grid, cols, rows, level, rng, start, solution, used, b
         if (used.has(kb) || kb === ka) continue;
         const gap = distFromA[b.y][b.x];
         if (gap < 8) continue;
-        if (doorDepth[a.y][a.x] !== doorDepth[b.y][b.x]) continue;
+        // A pair may straddle one partition: the far pad becomes a reward
+        // route once its door or gate opens, never a solvability crutch.
+        if (Math.abs(doorDepth[a.y][a.x] - doorDepth[b.y][b.x]) > 1) continue;
         if (Math.abs(distFromStart[a.y][a.x] - distFromStart[b.y][b.x]) < 4) continue;
         if (!best || gap > best.gap) best = { a, b, gap };
         if (gap >= minGap) break;
@@ -325,8 +357,9 @@ function placePortalPairs(grid, cols, rows, level, rng, start, solution, used, b
   return portals;
 }
 
-function doorDepthByCell(grid, cols, rows, start, doors) {
+function doorDepthByCell(grid, cols, rows, start, doors, gates) {
   const doorCells = new Set(doors.map((d) => d.x + "," + d.y));
+  for (const g of gates || []) doorCells.add(g.x + "," + g.y);
   const depth = [];
   for (let y = 0; y < rows; y++) depth.push(new Array(cols).fill(-1));
   const queue = [start];

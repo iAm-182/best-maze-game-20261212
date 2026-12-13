@@ -1,5 +1,6 @@
-// The minimap: a live map that fills in corridor by corridor as the player explores,
-// with the player, the exit, keys and danger marked once discovered.
+// The minimap: a filling chart that inks in corridor by corridor as the player
+// explores, with icons for the player, exit, keys, doors, lever gates, oil
+// flasks, portals and danger once discovered, and a legend naming them all.
 
 import { TILE } from "./maze-generator.js";
 import { PALETTE, drawStarShape } from "./renderer.js";
@@ -51,7 +52,7 @@ export function drawMinimap(ctx, rect, state) {
         ctx.fill();
         continue;
       }
-      ctx.fillStyle = tile === TILE.DOOR ? "#c47a1e" : "#f2d98c";
+      ctx.fillStyle = tile === TILE.DOOR ? "#c47a1e" : tile === TILE.GATE ? "#00b8c4" : "#f2d98c";
       ctx.fillRect(ox + x * cell, oy + y * cell, Math.ceil(cell), Math.ceil(cell));
     }
   }
@@ -93,6 +94,49 @@ export function drawMinimap(ctx, rect, state) {
     ctx.beginPath();
     ctx.arc(ox + (f.x + 0.5) * cell, oy + (f.y + 0.5) * cell, Math.max(3, cell * 0.4), 0, Math.PI * 2);
     ctx.fill();
+  }
+  for (const flask of maze.oils) {
+    if (flask.taken || !explored.has(flask.x + "," + flask.y)) continue;
+    ctx.fillStyle = PALETTE.oil;
+    ctx.beginPath();
+    ctx.arc(ox + (flask.x + 0.5) * cell, oy + (flask.y + 0.5) * cell, Math.max(3, cell * 0.42), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#fff3d6";
+    ctx.beginPath();
+    ctx.arc(ox + (flask.x + 0.5) * cell, oy + (flask.y + 0.5) * cell, Math.max(1.4, cell * 0.18), 0, Math.PI * 2);
+    ctx.fill();
+  }
+  for (const lever of maze.levers) {
+    if (!explored.has(lever.x + "," + lever.y)) continue;
+    const lx = ox + (lever.x + 0.5) * cell;
+    const ly = oy + (lever.y + 0.5) * cell;
+    ctx.fillStyle = lever.pulled ? "#2eff9e" : PALETTE.lever;
+    ctx.beginPath();
+    ctx.arc(lx, ly, Math.max(4.5, cell * 0.6), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#04242a";
+    ctx.font = "bold " + Math.max(8, cell * 0.72) + "px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("L" + (lever.id + 1), lx, ly + cell * 0.27);
+  }
+  for (const gate of maze.gates) {
+    if (!explored.has(gate.x + "," + gate.y)) continue;
+    const gx = ox + (gate.x + 0.5) * cell;
+    const gy = oy + (gate.y + 0.5) * cell;
+    ctx.strokeStyle = gate.open ? "#2eff9e" : PALETTE.lever;
+    ctx.lineWidth = Math.max(1.5, cell * 0.16);
+    ctx.strokeRect(gx - cell * 0.42, gy - cell * 0.42, cell * 0.84, cell * 0.84);
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold " + Math.max(8, cell * 0.72) + "px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(String(gate.id + 1), gx, gy + cell * 0.27);
+  }
+  for (const door of maze.doors) {
+    if (!explored.has(door.x + "," + door.y)) continue;
+    ctx.fillStyle = door.open ? "#ffe9c4" : "#ffd94d";
+    ctx.font = "bold " + Math.max(8, cell * 0.75) + "px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("D", ox + (door.x + 0.5) * cell, oy + (door.y + 0.5) * cell + cell * 0.28);
   }
 
   const exitKnown = explored.has(maze.exit.x + "," + maze.exit.y);
@@ -144,21 +188,26 @@ export function drawMinimap(ctx, rect, state) {
   ctx.fill();
 
   ctx.textAlign = "left";
-  ctx.font = "13px system-ui, sans-serif";
-  const legendY = rect.y + rect.h - 34;
-  const legendItem = (x, color, label) => {
+  ctx.font = "12.5px system-ui, sans-serif";
+  const legendItem = (x, y, color, label) => {
     ctx.fillStyle = color;
     ctx.beginPath();
-    ctx.arc(rect.x + x, legendY - 5, 5.5, 0, Math.PI * 2);
+    ctx.arc(rect.x + x, y - 4, 5, 0, Math.PI * 2);
     ctx.fill();
     ctx.fillStyle = PALETTE.text;
-    ctx.fillText(label, rect.x + x + 10, legendY);
+    ctx.fillText(label, rect.x + x + 9, y);
   };
-  legendItem(16, PALETTE.player, "You");
-  legendItem(64, "#2eff9e", "Exit");
-  legendItem(110, "#ffd94d", heldKeys.length > 0 ? "Key held!" : "Key");
-  legendItem(198, PALETTE.wisp, "Wisp");
-  legendItem(250, PALETTE.trap, "Spikes");
+  const row1 = rect.y + rect.h - 40;
+  const row2 = rect.y + rect.h - 18;
+  legendItem(14, row1, PALETTE.player, "You");
+  legendItem(58, row1, "#2eff9e", "Exit");
+  legendItem(102, row1, "#ffd94d", heldKeys.length > 0 ? "Key held!" : "Key");
+  legendItem(196, row1, PALETTE.wisp, "Wisp");
+  legendItem(244, row1, PALETTE.trap, "Spikes");
+  legendItem(14, row2, PALETTE.lever, "Lever/Gate");
+  legendItem(116, row2, PALETTE.oil, "Oil");
+  legendItem(156, row2, PALETTE.portal, "Portal");
+  legendItem(216, row2, PALETTE.star, "Star");
 }
 
 function wallKnown(maze, explored, x, y) {
